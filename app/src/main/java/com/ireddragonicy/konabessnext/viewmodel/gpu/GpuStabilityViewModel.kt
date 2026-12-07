@@ -14,7 +14,6 @@ import com.ireddragonicy.konabessnext.repository.SettingsRepository
 import com.ireddragonicy.konabessnext.repository.ShellRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -42,7 +41,6 @@ class GpuStabilityViewModel @Inject constructor(
     val uiState: StateFlow<GpuStabilityUiState> = _uiState.asStateFlow()
 
     private var sweepJob: Job? = null
-    private var elapsedJob: Job? = null
 
     init {
         // React to root-mode toggle changes from Settings. The app uses a
@@ -170,6 +168,17 @@ class GpuStabilityViewModel @Inject constructor(
         _uiState.update { it.copy(throttlingRatioPct = safe) }
     }
 
+    /** Configure the cooldown pause (in seconds) between consecutive frequency points. */
+    fun setCooldownSec(seconds: Int) {
+        val safe = seconds.coerceIn(0, 30)
+        _uiState.update { it.copy(cooldownSec = safe) }
+    }
+
+    /** Configure whether thermal throttling immediately aborts the whole sweep or just marks the point failed. */
+    fun setAbortOnThrottle(abort: Boolean) {
+        _uiState.update { it.copy(abortOnThrottle = abort) }
+    }
+
     /** Begin the test. Dispatches to pinning-sweep or free-run based on capability. */
     fun startTest() {
         val snapshot = _uiState.value
@@ -242,16 +251,18 @@ class GpuStabilityViewModel @Inject constructor(
                 currentTargetHz = candidates.first(),
                 runCandidateFrequenciesHz = candidates,
                 elapsedSec = 0,
+                isCoolingDown = false,
                 currentSamples = emptyList(),
+                failureReason = null,
                 failureMessage = null,
                 maxGpuTempC = null,
+                currentFps = null,
                 // Reset dialog state for the new run; if this run ends in a
                 // terminal status, the dialog will be (re-)armed by handleEvent.
                 resultsDialogStatus = null,
                 resultsDialogDismissed = true,
             )
         }
-        startElapsedTicker()
         // Build the state from the live snapshot so the per-point duration
         // reflects whatever the user last set (and not a stale copy captured
         // before the run started). Pass the user-selected candidate list to
@@ -264,7 +275,6 @@ class GpuStabilityViewModel @Inject constructor(
                 }
             } catch (ce: kotlinx.coroutines.CancellationException) {
                 _uiState.update { it.copy(status = StabilityStatus.Aborted) }
-                stopElapsedTicker()
                 restoreWindowBrightness()
                 throw ce
             }
@@ -280,14 +290,16 @@ class GpuStabilityViewModel @Inject constructor(
                 currentTargetHz = null,
                 runCandidateFrequenciesHz = emptyList(),
                 elapsedSec = 0,
+                isCoolingDown = false,
                 currentSamples = emptyList(),
+                failureReason = null,
                 failureMessage = null,
                 maxGpuTempC = null,
+                currentFps = null,
                 resultsDialogStatus = null,
                 resultsDialogDismissed = true,
             )
         }
-        startElapsedTicker()
         val currentSnapshot = _uiState.value
         sweepJob = viewModelScope.launch {
             try {
@@ -315,7 +327,6 @@ class GpuStabilityViewModel @Inject constructor(
                         elapsedSec = 0,
                     )
                 }
-                stopElapsedTicker()
                 restoreWindowBrightness()
                 throw ce
             }
@@ -325,6 +336,8 @@ class GpuStabilityViewModel @Inject constructor(
     /** Stop the sweep early. Original GPU limits are restored by the repository. */
     fun stopTest() {
         if (_uiState.value.status != StabilityStatus.Running) return
+        sweepJob?.cancel()
+        sweepJob = null
         viewModelScope.launch { stabilityRepository.cancelTest() }
     }
 
@@ -362,16 +375,32 @@ class GpuStabilityViewModel @Inject constructor(
         stabilityRepository.reportRenderError(code)
     }
 
+    /** Called from the GL renderer to report live FPS & frame heartbeat. */
+    fun onRenderFps(fps: Float) {
+        stabilityRepository.reportFrameStats(fps)
+    }
+
     private fun handleEvent(event: GpuStabilityRepository.TestEvent) {
         when (event) {
             is GpuStabilityRepository.TestEvent.SampleCollected -> {
                 val sample = event.sample
-                val maxTemp = sequenceOf(_uiState.value.maxGpuTempC, sample.temperatureC)
-                    .filterNotNull().maxOrNull()
                 _uiState.update { current ->
+                    val maxTemp = sequenceOf(current.maxGpuTempC, sample.temperatureC)
+                        .filterNotNull().maxOrNull()
+                    val nextElapsed = if (event.elapsedSec > 0) event.elapsedSec else current.elapsedSec + 1
                     current.copy(
                         currentSamples = current.currentSamples + sample,
                         maxGpuTempC = maxTemp,
+                        elapsedSec = nextElapsed,
+                        currentFps = sample.fps ?: current.currentFps,
+                    )
+                }
+            }
+            is GpuStabilityRepository.TestEvent.CooldownState -> {
+                _uiState.update {
+                    it.copy(
+                        isCoolingDown = event.active,
+                        currentFps = if (event.active) null else it.currentFps,
                     )
                 }
             }
@@ -395,11 +424,11 @@ class GpuStabilityViewModel @Inject constructor(
                 }
             }
             is GpuStabilityRepository.TestEvent.Failed -> {
-                stopElapsedTicker()
                 _uiState.update {
                     it.copy(
                         status = StabilityStatus.Failed,
                         failureReason = event.reason,
+                        isCoolingDown = false,
                         currentTargetHz = null,
                         runCandidateFrequenciesHz = emptyList(),
                         elapsedSec = 0,
@@ -413,12 +442,12 @@ class GpuStabilityViewModel @Inject constructor(
                 restoreWindowBrightness()
             }
             GpuStabilityRepository.TestEvent.AllCompleted -> {
-                stopElapsedTicker()
                 _uiState.update {
                     val allPassed = it.results.isNotEmpty() && it.results.all { r -> r.passed }
                     val terminal = if (allPassed) StabilityStatus.Completed else StabilityStatus.Failed
                     it.copy(
                         status = terminal,
+                        isCoolingDown = false,
                         currentTargetHz = null,
                         runCandidateFrequenciesHz = emptyList(),
                         elapsedSec = 0,
@@ -429,7 +458,6 @@ class GpuStabilityViewModel @Inject constructor(
                 restoreWindowBrightness()
             }
             GpuStabilityRepository.TestEvent.Aborted -> {
-                stopElapsedTicker()
                 if (_uiState.value.mode == GpuTestMode.Freerun) {
                     // In freerun mode "aborted" simply means the user stopped
                     // the test. Snap back to Idle so the Start button reappears
@@ -437,6 +465,7 @@ class GpuStabilityViewModel @Inject constructor(
                     _uiState.update {
                         it.copy(
                             status = StabilityStatus.Idle,
+                            isCoolingDown = false,
                             currentTargetHz = null,
                             runCandidateFrequenciesHz = emptyList(),
                             elapsedSec = 0,
@@ -446,6 +475,7 @@ class GpuStabilityViewModel @Inject constructor(
                     _uiState.update {
                         it.copy(
                             status = StabilityStatus.Aborted,
+                            isCoolingDown = false,
                             currentTargetHz = null,
                             runCandidateFrequenciesHz = emptyList(),
                             resultsDialogStatus = StabilityStatus.Aborted,
@@ -456,26 +486,6 @@ class GpuStabilityViewModel @Inject constructor(
                 restoreWindowBrightness()
             }
         }
-    }
-
-    private fun startElapsedTicker() {
-        stopElapsedTicker()
-        elapsedJob = viewModelScope.launch {
-            while (_uiState.value.status == StabilityStatus.Running) {
-                delay(1_000L)
-                _uiState.update { current ->
-                    val pinning = current.mode == GpuTestMode.Pinning
-                    val next = (current.elapsedSec + 1)
-                        .let { if (pinning) it.coerceAtMost(current.durationPerPointSec) else it }
-                    current.copy(elapsedSec = next)
-                }
-            }
-        }
-    }
-
-    private fun stopElapsedTicker() {
-        elapsedJob?.cancel()
-        elapsedJob = null
     }
 
     /**
@@ -490,11 +500,10 @@ class GpuStabilityViewModel @Inject constructor(
     override fun onCleared() {
         super.onCleared()
         sweepJob?.cancel()
-        elapsedJob?.cancel()
         // Always release the brightness override when the ViewModel is torn
         // down, regardless of whether the test was running. Idempotent — if
         // we were never dimmed, this is a no-op.
         restoreWindowBrightness()
-        viewModelScope.launch { stabilityRepository.cancelTest() }
+        stabilityRepository.cancelAndRestoreAsync()
     }
 }

@@ -26,6 +26,9 @@ class GpuStressSurfaceView @JvmOverloads constructor(
     // Track the last fixed size per instance so new view instances always apply setFixedSize.
     private var lastFixedW: Int = 0
     private var lastFixedH: Int = 0
+    private var viewW: Int = 0
+    private var viewH: Int = 0
+    private var renderScale: Float = DEFAULT_RENDER_SCALE
 
     init {
         setEGLContextClientVersion(2)
@@ -43,8 +46,23 @@ class GpuStressSurfaceView @JvmOverloads constructor(
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         if (w <= 0 || h <= 0) return
-        val scaledW = (w * RENDER_SCALE).toInt().coerceAtLeast(1)
-        val scaledH = (h * RENDER_SCALE).toInt().coerceAtLeast(1)
+        viewW = w
+        viewH = h
+        applyFixedSize()
+    }
+
+    fun setRenderScale(scale: Float) {
+        val clamped = scale.coerceIn(0.25f, 1.0f)
+        if (clamped == renderScale) return
+        renderScale = clamped
+        if (viewW > 0 && viewH > 0) {
+            applyFixedSize()
+        }
+    }
+
+    private fun applyFixedSize() {
+        val scaledW = (viewW * renderScale).toInt().coerceAtLeast(1)
+        val scaledH = (viewH * renderScale).toInt().coerceAtLeast(1)
         if (scaledW != lastFixedW || scaledH != lastFixedH) {
             holder.setFixedSize(scaledW, scaledH)
             lastFixedW = scaledW
@@ -53,6 +71,7 @@ class GpuStressSurfaceView @JvmOverloads constructor(
     }
 
     fun setStressActive(active: Boolean) {
+        rendererImpl.resetFpsCounter()
         renderMode = if (active) RENDERMODE_CONTINUOUSLY else RENDERMODE_WHEN_DIRTY
         if (!active) requestRender()
     }
@@ -64,14 +83,16 @@ class GpuStressSurfaceView @JvmOverloads constructor(
         }
     }
 
+    fun bindFpsCallback(callback: (Float) -> Unit) {
+        rendererImpl.onFpsUpdated = callback
+    }
+
     companion object {
         /**
-         * Fraction of the View's laid-out size that the GL surface is
-         * actually rendered at. 0.5 means we render into a buffer half the
-         * width and half the height — a quarter of the fragments — and
-         * the platform stretches it back to fill the View.
+         * Default fraction of the View's laid-out size that the GL surface is
+         * actually rendered at.
          */
-        private const val RENDER_SCALE: Float = 0.5f
+        private const val DEFAULT_RENDER_SCALE: Float = 0.5f
     }
 }
 
@@ -103,8 +124,16 @@ private class GpuStressRenderer : GLSurfaceView.Renderer {
     private var widthPx: Int = 1
     private var heightPx: Int = 1
     private var startTimeNanos: Long = 0L
+    private var fpsWindowStartNanos: Long = 0L
+    private var fpsFrameCount: Int = 0
 
     var onError: ((Int) -> Unit)? = null
+    var onFpsUpdated: ((Float) -> Unit)? = null
+
+    fun resetFpsCounter() {
+        fpsWindowStartNanos = 0L
+        fpsFrameCount = 0
+    }
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
         GLES20.glClearColor(0.075f, 0.067f, 0.082f, 1f)
@@ -199,6 +228,21 @@ private class GpuStressRenderer : GLSurfaceView.Renderer {
             reportError(err)
         } else if (err == 0) {
             lastReportedError = 0
+        }
+
+        val nowNanos = System.nanoTime()
+        if (fpsWindowStartNanos == 0L) {
+            fpsWindowStartNanos = nowNanos
+            fpsFrameCount = 0
+        } else {
+            fpsFrameCount++
+            val elapsedNanos = nowNanos - fpsWindowStartNanos
+            if (elapsedNanos >= 500_000_000L) {
+                val fps = fpsFrameCount * 1_000_000_000f / elapsedNanos
+                onFpsUpdated?.invoke(fps)
+                fpsWindowStartNanos = nowNanos
+                fpsFrameCount = 0
+            }
         }
     }
 

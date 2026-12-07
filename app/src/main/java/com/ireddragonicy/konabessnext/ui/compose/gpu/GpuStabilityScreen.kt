@@ -50,6 +50,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.Switch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -84,6 +85,7 @@ fun GpuStabilityScreen(
     val surfaceView = remember {
         GpuStressSurfaceView(context).apply {
             bindErrorCallback { code -> viewModel.onRenderError(code) }
+            bindFpsCallback { fps -> viewModel.onRenderFps(fps) }
         }
     }
 
@@ -102,8 +104,9 @@ fun GpuStabilityScreen(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
-    LaunchedEffect(state.status, surfaceView) {
-        surfaceView?.setStressActive(state.status == StabilityStatus.Running)
+    LaunchedEffect(state.status, state.isCoolingDown, surfaceView) {
+        val rendering = state.status == StabilityStatus.Running && !state.isCoolingDown
+        surfaceView?.setStressActive(rendering)
         surfaceView?.keepScreenOn = state.status == StabilityStatus.Running
     }
 
@@ -161,6 +164,8 @@ fun GpuStabilityScreen(
                     ConfigCard(
                         state = state,
                         onDurationChanged = viewModel::setDurationPerPoint,
+                        onCooldownChanged = viewModel::setCooldownSec,
+                        onAbortOnThrottleChanged = viewModel::setAbortOnThrottle,
                         onSelectFrequenciesClick = { showFreqPicker = true },
                     )
                 }
@@ -287,23 +292,32 @@ private fun HeaderCard(state: GpuStabilityUiState, onRefresh: () -> Unit, modifi
                 )
                 val latestBusy = state.currentSamples.lastOrNull()?.gpuBusyPct
                 val peakTemp = state.maxGpuTempC
-                if (latestBusy != null || peakTemp != null) {
+                val currentFps = state.currentFps
+                if (latestBusy != null || peakTemp != null || currentFps != null) {
                     Spacer(Modifier.size(2.dp))
                     Text(
                         text = buildString {
-                            if (latestBusy != null) {
-                                append(stringResource(R.string.stability_running_busy_fmt, latestBusy))
+                            val parts = mutableListOf<String>()
+                            if (currentFps != null) {
+                                parts += stringResource(R.string.stability_running_fps_fmt, currentFps)
                             }
-                            if (latestBusy != null && peakTemp != null) {
-                                append("  •  ")
+                            if (latestBusy != null) {
+                                parts += stringResource(R.string.stability_running_busy_fmt, latestBusy)
                             }
                             if (peakTemp != null) {
-                                append(stringResource(R.string.stability_running_temp_fmt, peakTemp))
+                                parts += stringResource(R.string.stability_running_temp_fmt, peakTemp)
                             }
+                            append(parts.joinToString("  •  "))
                         },
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }
+            } else if (state.status == StabilityStatus.Running && state.currentFps != null) {
+                Spacer(Modifier.size(4.dp))
+                Text(
+                    text = stringResource(R.string.stability_running_fps_fmt, state.currentFps),
+                    style = MaterialTheme.typography.bodySmall,
+                )
             }
         }
     }
@@ -320,7 +334,9 @@ private fun headerStatusLine(state: GpuStabilityUiState): String {
             }
         }
         StabilityStatus.Running -> {
-            if (state.mode == com.ireddragonicy.konabessnext.model.gpu.GpuTestMode.Freerun) {
+            if (state.isCoolingDown) {
+                stringResource(R.string.stability_cooling_down)
+            } else if (state.mode == com.ireddragonicy.konabessnext.model.gpu.GpuTestMode.Freerun) {
                 // In freerun mode we don't lock to a specific MHz, just count
                 // the samples we've collected.
                 stringResource(R.string.stability_freerun_running_fmt, state.elapsedSec)
@@ -341,6 +357,8 @@ private fun headerStatusLine(state: GpuStabilityUiState): String {
 private fun ConfigCard(
     state: GpuStabilityUiState,
     onDurationChanged: (Int) -> Unit,
+    onCooldownChanged: (Int) -> Unit,
+    onAbortOnThrottleChanged: (Boolean) -> Unit,
     onSelectFrequenciesClick: () -> Unit,
 ) {
     Card(
@@ -369,6 +387,34 @@ private fun ConfigCard(
                     min = 5,
                     max = 600,
                     suffix = "s",
+                )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    stringResource(R.string.stability_cooldown_label),
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Stepper(
+                    value = state.cooldownSec,
+                    onChange = onCooldownChanged,
+                    step = 5,
+                    min = 0,
+                    max = 30,
+                    suffix = "s",
+                )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    stringResource(R.string.stability_continue_on_throttle),
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Switch(
+                    checked = !state.abortOnThrottle,
+                    onCheckedChange = { continueOnThrottle ->
+                        onAbortOnThrottleChanged(!continueOnThrottle)
+                    },
                 )
             }
             // Frequency picker. Only meaningful when at least one frequency
@@ -437,19 +483,21 @@ private fun SurfaceViewCard(
                     factory = { surfaceView },
                 )
             }
-            if (surfaceView == null || state.status != StabilityStatus.Running) {
+            if (surfaceView == null || state.status != StabilityStatus.Running || state.isCoolingDown) {
                 Surface(
                     color = Color.Black.copy(alpha = 0.55f),
                     shape = RoundedCornerShape(16.dp),
                 ) {
                     Text(
-                        text = when (state.status) {
-                            StabilityStatus.Idle -> stringResource(R.string.stability_idle_hint)
-                            StabilityStatus.Completed -> stringResource(R.string.stability_summary_pass)
-                            StabilityStatus.Failed -> state.failureReason?.localized()
+                        text = when {
+                            state.status == StabilityStatus.Running && state.isCoolingDown ->
+                                stringResource(R.string.stability_cooling_down)
+                            state.status == StabilityStatus.Idle -> stringResource(R.string.stability_idle_hint)
+                            state.status == StabilityStatus.Completed -> stringResource(R.string.stability_summary_pass)
+                            state.status == StabilityStatus.Failed -> state.failureReason?.localized()
                                 ?: state.failureMessage
                                 ?: stringResource(R.string.stability_failure_generic)
-                            StabilityStatus.Aborted -> stringResource(R.string.stability_aborted)
+                            state.status == StabilityStatus.Aborted -> stringResource(R.string.stability_aborted)
                             else -> ""
                         },
                         color = Color.White,
@@ -830,6 +878,7 @@ private fun FailureReason.localized(): String = when (this) {
     FailureReason.WriteFreqRejected -> stringResource(R.string.stability_failure_write_freq_rejected)
     is FailureReason.RendererGlError ->
         stringResource(R.string.stability_failure_renderer_gl_fmt, glErrorHex)
+    FailureReason.RendererHang -> stringResource(R.string.stability_failure_renderer_hang)
     is FailureReason.ThrottledBelow ->
         stringResource(R.string.stability_failure_throttled_below_fmt, throttleRatioPct)
     FailureReason.NoLoad -> stringResource(R.string.stability_failure_no_load)

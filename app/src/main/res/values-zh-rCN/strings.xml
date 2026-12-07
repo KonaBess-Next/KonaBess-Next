@@ -790,4 +790,9 @@
     <string name="stability_failure_devfreq_node_missing">未找到 GPU devfreq 节点。</string>
     <string name="stability_failure_unknown">未知失败原因。</string>
     <string name="stability_fail_reason_fmt">未通过 — %1$d MHz：%2$s</string>
+    <string name="stability_failure_renderer_hang">GPU 渲染器假死（长时间未完成帧绘制）</string>
+    <string name="stability_running_fps_fmt">%1$.1f FPS</string>
+    <string name="stability_cooldown_label">频点间冷却时间</string>
+    <string name="stability_cooling_down">正在冷却降温，准备测试下一频点…</string>
+    <string name="stability_continue_on_throttle">遇热降频时继续测试后续频点</string>
 </resources>

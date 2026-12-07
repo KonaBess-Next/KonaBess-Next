@@ -849,5 +849,10 @@
     <!-- Per-point failure row format, used in the results list and dialog.
          %1$d = MHz, %2$s = localized reason. -->
     <string name="stability_fail_reason_fmt">FAIL — %1$d MHz: %2$s</string>
+    <string name="stability_failure_renderer_hang">GPU renderer hung (no frame completed)</string>
+    <string name="stability_running_fps_fmt">%1$.1f FPS</string>
+    <string name="stability_cooldown_label">Cooldown between points</string>
+    <string name="stability_cooling_down">Cooling down before next frequency…</string>
+    <string name="stability_continue_on_throttle">Continue sweep on thermal throttle</string>
 
 </resources>

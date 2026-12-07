@@ -9,9 +9,12 @@ import com.ireddragonicy.konabessnext.model.gpu.GpuSample
 import com.ireddragonicy.konabessnext.model.gpu.GpuStabilityUiState
 import com.ireddragonicy.konabessnext.model.gpu.StabilityStatus
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -19,6 +22,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -81,6 +85,7 @@ class GpuStabilityRepository @Inject constructor(
             "/sys/devices/platform/soc/soc:qcom,kgsl-3d0/devfreq/busy",
             "/sys/devices/platform/soc/*.qcom,kgsl-3d0/devfreq/busy",
             "/sys/class/devfreq/*/busy",
+            "/sys/class/kgsl/kgsl-3d0/devfreq/gpu_load",
         )
         val TEMP_FALLBACK_PATH = "/sys/class/kgsl/kgsl-3d0/temp"
         val THERMAL_ZONE_CMDS: List<String> = listOf(
@@ -94,6 +99,9 @@ class GpuStabilityRepository @Inject constructor(
 
         /** Consecutive seconds with gpu_busy == 0 before declaring that the stress failed to engage. */
         const val DEFAULT_NO_LOAD_WINDOW_SEC = 5
+
+        /** Milliseconds without a completed GL frame (once rendering started) before declaring a GPU hang. */
+        const val RENDER_HANG_TIMEOUT_MS = 6_000L
     }
 
     /** Snapshot of the values we overwrote, used to restore on stop. */
@@ -104,10 +112,13 @@ class GpuStabilityRepository @Inject constructor(
         val nodeDir: String?,
     )
 
+    private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _events = MutableSharedFlow<TestEvent>(extraBufferCapacity = 16)
     private val _running = MutableStateFlow(false)
-    private var currentJob: Job? = null
-    private var lastSeenRenderError: Int? = null
+    @Volatile private var currentJob: Job? = null
+    @Volatile private var lastSeenRenderError: Int? = null
+    @Volatile private var lastReportedFps: Float? = null
+    @Volatile private var lastFrameRenderedMs: Long = 0L
     private var originalLimits: OriginalLimits? = null
 
     @Volatile private var resolvedCurFreqPath: String? = null
@@ -155,6 +166,24 @@ class GpuStabilityRepository @Inject constructor(
     }
 
     /**
+     * Report live rendering FPS and frame heartbeat from the GL thread.
+     */
+    fun reportFrameStats(fps: Float) {
+        lastReportedFps = fps
+        lastFrameRenderedMs = System.currentTimeMillis()
+    }
+
+    fun clearFrameStats() {
+        lastReportedFps = null
+        lastFrameRenderedMs = 0L
+    }
+
+    private fun isRendererHung(nowMs: Long = System.currentTimeMillis()): Boolean {
+        val last = lastFrameRenderedMs
+        return last > 0L && (nowMs - last) > RENDER_HANG_TIMEOUT_MS
+    }
+
+    /**
      * Run the full stability sweep sequentially across [activeFrequenciesHz]. Each
      * frequency is locked for [GpuStabilityUiState.durationPerPointSec] seconds.
      *
@@ -186,24 +215,44 @@ class GpuStabilityRepository @Inject constructor(
         }
         val original = readOriginalLimits(nodeDir)
         originalLimits = original
+        clearFrameStats()
+        currentJob = currentCoroutineContext()[Job]
         _running.value = true
+        var abortedByFailure = false
         try {
-            for (target in candidates) {
+            for ((idx, target) in candidates.withIndex()) {
                 if (!_running.value) break
                 val pointResult = testFrequency(
                     nodeDir = nodeDir,
                     targetFreqHz = target,
                     durationSec = state.durationPerPointSec,
                     throttleRatioPct = state.throttlingRatioPct,
-                    onSample = { sample -> publish(TestEvent.SampleCollected(sample)) },
+                    onSample = { sample, sec -> publish(TestEvent.SampleCollected(sample, sec)) },
                 )
                 publish(TestEvent.PointFinished(pointResult))
                 if (!pointResult.passed) {
-                    publish(TestEvent.Failed(reason = pointResult.failureReason ?: FailureReason.Unknown))
-                    break
+                    val reason = pointResult.failureReason ?: FailureReason.Unknown
+                    val shouldContinueOnThrottle =
+                        reason is FailureReason.ThrottledBelow && !state.abortOnThrottle
+                    if (!shouldContinueOnThrottle) {
+                        abortedByFailure = true
+                        publish(TestEvent.Failed(reason = reason))
+                        break
+                    }
+                }
+                if (_running.value && state.cooldownSec > 0 && idx < candidates.lastIndex) {
+                    // Pause rendering and watchdog during cooldown, and temporarily restore limits.
+                    clearFrameStats()
+                    publish(TestEvent.CooldownState(active = true))
+                    restoreLimits(original, nodeDir)
+                    try {
+                        delay(state.cooldownSec * 1_000L)
+                    } finally {
+                        publish(TestEvent.CooldownState(active = false))
+                    }
                 }
             }
-            if (_running.value) {
+            if (_running.value && !abortedByFailure) {
                 publish(TestEvent.AllCompleted)
             }
         } catch (ce: CancellationException) {
@@ -211,6 +260,8 @@ class GpuStabilityRepository @Inject constructor(
             throw ce
         } finally {
             _running.value = false
+            currentJob = null
+            clearFrameStats()
             withContext(NonCancellable) { restoreLimits(original, nodeDir) }
             originalLimits = null
         }
@@ -234,22 +285,46 @@ class GpuStabilityRepository @Inject constructor(
             this@flow.emit(event)
         }
         originalLimits = null
+        clearFrameStats()
+        currentJob = currentCoroutineContext()[Job]
         _running.value = true
+        var failed = false
+        var elapsedSec = 0
         try {
             while (_running.value) {
+                delay(1_000L)
+                if (!_running.value) break
+                elapsedSec++
                 val renderErr = lastSeenRenderError
                 if (renderErr != null && renderErr != 0) {
+                    failed = true
                     publish(TestEvent.Failed(
                         FailureReason.RendererGlError("0x${Integer.toHexString(renderErr)}")
                     ))
                     break
                 }
-                delay(1_000L)
+                if (isRendererHung()) {
+                    failed = true
+                    publish(TestEvent.Failed(FailureReason.RendererHang))
+                    break
+                }
+                val sample = if (shellExecutor.isRootMode) {
+                    readSample(targetFreqHz = 0L)
+                } else {
+                    GpuSample(
+                        timestampMs = System.currentTimeMillis(),
+                        targetFreqHz = 0L,
+                        curFreqHz = 0L,
+                        gpuBusyPct = null,
+                        temperatureC = null,
+                        throttled = false,
+                        renderErrorCode = renderErr?.takeIf { it != 0 },
+                        fps = lastReportedFps,
+                    )
+                }
+                publish(TestEvent.SampleCollected(sample, elapsedSec))
             }
-            if (_running.value) {
-                // Loop exited because of a renderer failure, not a user cancel.
-                // Already published Failed above.
-            } else {
+            if (!_running.value && !failed) {
                 publish(TestEvent.Aborted)
             }
         } catch (ce: CancellationException) {
@@ -257,7 +332,9 @@ class GpuStabilityRepository @Inject constructor(
             throw ce
         } finally {
             _running.value = false
+            currentJob = null
             clearRenderError()
+            clearFrameStats()
         }
     }.flowOn(Dispatchers.IO)
 
@@ -279,16 +356,60 @@ class GpuStabilityRepository @Inject constructor(
     }
 
     /**
+     * Fire-and-forget cancellation & limit restoration on an independent scope,
+     * safe to invoke from [androidx.lifecycle.ViewModel.onCleared] where `viewModelScope`
+     * is already cancelled.
+     */
+    fun cancelAndRestoreAsync() {
+        _running.value = false
+        currentJob?.cancel()
+        currentJob = null
+        cleanupScope.launch {
+            val orig = originalLimits
+            val nodeDir = orig?.nodeDir ?: resolveGovernorNode()
+            if (orig != null && nodeDir != null) {
+                restoreLimits(orig, nodeDir)
+            }
+            originalLimits = null
+        }
+    }
+
+    /**
+     * Write [minFreqHz] and [maxFreqHz] in an order that respects Linux devfreq's
+     * invariant (`min_freq <= max_freq` at every step).
+     */
+    private suspend fun writeFreqBounds(nodeDir: String, minFreqHz: Long, maxFreqHz: Long): Boolean {
+        val currentMax = shellExecutor.execForOutput("cat '$nodeDir/max_freq' 2>/dev/null")
+            .firstOrNull()?.trim()?.toLongOrNull()
+        val writeMaxFirst = currentMax != null && minFreqHz > currentMax
+        return if (writeMaxFirst) {
+            shellExecutor.execAndCheck(
+                "echo $maxFreqHz > $nodeDir/max_freq",
+                "echo $minFreqHz > $nodeDir/min_freq",
+            )
+        } else {
+            shellExecutor.execAndCheck(
+                "echo $minFreqHz > $nodeDir/min_freq",
+                "echo $maxFreqHz > $nodeDir/max_freq",
+            )
+        }
+    }
+
+    /**
      * Try to lock the GPU at [targetFreqHz]. Returns true on success. Used by callers
      * (and tests) that want to drive a single frequency manually.
      */
     suspend fun pinFrequency(nodeDir: String, targetFreqHz: Long): Boolean = withContext(Dispatchers.IO) {
         if (!shellExecutor.isRootMode) return@withContext false
-        shellExecutor.execAndCheck(
-            "echo performance > $nodeDir/governor",
-            "echo $targetFreqHz > $nodeDir/min_freq",
-            "echo $targetFreqHz > $nodeDir/max_freq",
-        )
+        // Switching to "performance" is best-effort: some kernels only expose
+        // "msm-adreno-tz" without a "performance" governor, and setting
+        // min_freq == max_freq already pins the clock under any devfreq governor.
+        val availGovs = shellExecutor.execForOutput("cat '$nodeDir/available_governors' 2>/dev/null")
+            .firstOrNull()?.split(Regex("\\s+")) ?: emptyList()
+        if (availGovs.contains("performance")) {
+            shellExecutor.execAndCheck("echo performance > $nodeDir/governor")
+        }
+        writeFreqBounds(nodeDir, targetFreqHz, targetFreqHz)
     }
 
     /**
@@ -299,8 +420,14 @@ class GpuStabilityRepository @Inject constructor(
     private suspend fun restoreLimits(original: OriginalLimits, nodeDir: String) = withContext(Dispatchers.IO) {
         if (!shellExecutor.isRootMode) return@withContext
         try {
-            original.minFreqHz?.let { shellExecutor.execAndCheck("echo $it > $nodeDir/min_freq") }
-            original.maxFreqHz?.let { shellExecutor.execAndCheck("echo $it > $nodeDir/max_freq") }
+            val min = original.minFreqHz
+            val max = original.maxFreqHz
+            if (min != null && max != null) {
+                writeFreqBounds(nodeDir, min, max)
+            } else {
+                min?.let { shellExecutor.execAndCheck("echo $it > $nodeDir/min_freq") }
+                max?.let { shellExecutor.execAndCheck("echo $it > $nodeDir/max_freq") }
+            }
             original.governor?.let { shellExecutor.execAndCheck("echo '$it' > $nodeDir/governor") }
         } catch (e: Exception) {
             Log.w(TAG, "restoreLimits failed: ${e.message}")
@@ -312,7 +439,7 @@ class GpuStabilityRepository @Inject constructor(
         targetFreqHz: Long,
         durationSec: Int,
         throttleRatioPct: Int,
-        onSample: suspend (GpuSample) -> Unit = {},
+        onSample: suspend (GpuSample, Int) -> Unit = { _, _ -> },
     ): FreqPointResult {
         val pinned = pinFrequency(nodeDir, targetFreqHz)
         if (!pinned) {
@@ -328,7 +455,6 @@ class GpuStabilityRepository @Inject constructor(
         // (We clear at the *end* of the point instead, so the caller can pre-set
         // an error code in tests without having to coordinate with timing.)
         val samples = mutableListOf<GpuSample>()
-        var lastSeenErrorInPoint: Int? = null
         var throttleStreak = 0
         var noLoadStreak = 0
         val startMs = System.currentTimeMillis()
@@ -342,15 +468,22 @@ class GpuStabilityRepository @Inject constructor(
             val now = System.currentTimeMillis()
             val sleepMs = (tickMs + sec * 1000L) - now
             if (sleepMs > 0) delay(sleepMs)
+            if (!_running.value) {
+                failureReason = FailureReason.AbortedByUser
+                break
+            }
             val sample = readSample(targetFreqHz)
             samples += sample
             // Stream this sample up to the caller (the ViewModel appends it to
             // currentSamples so the chart updates in real time).
-            onSample(sample)
+            onSample(sample, sec + 1)
             val renderErr = lastSeenRenderError
             if (renderErr != null && renderErr != 0) {
-                lastSeenErrorInPoint = renderErr
                 failureReason = FailureReason.RendererGlError("0x${Integer.toHexString(renderErr)}")
+                break
+            }
+            if (isRendererHung()) {
+                failureReason = FailureReason.RendererHang
                 break
             }
             val ratio = if (targetFreqHz > 0L) sample.curFreqHz.toDouble() / targetFreqHz else 0.0
@@ -391,27 +524,46 @@ class GpuStabilityRepository @Inject constructor(
             ?.also { resolvedCurFreqPath = it }
         val busyPath = resolvedBusyPath ?: resolveFirstWorkingPath(BUSY_PATHS, asLong = false)
             ?.also { resolvedBusyPath = it }
-        val tempPath = resolvedTempPath
         val tempCmd = resolvedTempCommand ?: pickTemperatureCommand()?.also { resolvedTempCommand = it }
+        val resolvedTempPathAfterPick = resolvedTempPath
+
         val sb = StringBuilder()
-        sb.append("cat '").append(curFreqPath ?: "/dev/null").append("' 2>/dev/null; ")
-        if (busyPath != null) {
-            sb.append("cat '").append(busyPath).append("' 2>/dev/null; ")
+        if (curFreqPath != null) {
+            sb.append("echo \"F:$(cat '").append(curFreqPath).append("' 2>/dev/null | head -n 1)\"; ")
         } else {
-            // busy path unknown → emit a placeholder so the row index of
-            // the temperature sample below stays stable across reads.
-            sb.append("echo 0; ")
+            sb.append("echo \"F:\"; ")
         }
-        if (tempPath != null) {
-            sb.append("cat '").append(tempPath).append("' 2>/dev/null; ")
+        if (busyPath != null) {
+            sb.append("echo \"B:$(cat ").append(if (busyPath.contains('*')) busyPath else "'$busyPath'").append(" 2>/dev/null | head -n 1)\"; ")
+        } else {
+            sb.append("echo \"B:0\"; ")
+        }
+        if (resolvedTempPathAfterPick != null) {
+            sb.append("echo \"T:$(cat '").append(resolvedTempPathAfterPick).append("' 2>/dev/null | head -n 1)\"; ")
         } else if (tempCmd != null) {
-            sb.append(tempCmd).append(" 2>/dev/null; ")
+            sb.append("echo \"T:$(").append(tempCmd).append(" 2>/dev/null | head -n 1)\"; ")
+        } else {
+            sb.append("echo \"T:\"; ")
         }
         val raw = shellExecutor.execForOutput(sb.toString())
 
-        val curFreq = raw.getOrNull(0)?.trim()?.toLongOrNull()?.takeIf { it > 0L } ?: 0L
-        val busy = parsePercentInt(raw.getOrNull(1)?.trim())
-        val tempRaw = raw.getOrNull(2)?.trim()?.toLongOrNull()
+        val hasPrefix = raw.any { it.startsWith("F:") || it.startsWith("B:") || it.startsWith("T:") }
+        val freqLine: String?
+        val busyLine: String?
+        val tempLine: String?
+        if (hasPrefix) {
+            freqLine = raw.firstOrNull { it.startsWith("F:") }?.removePrefix("F:")?.trim()
+            busyLine = raw.firstOrNull { it.startsWith("B:") }?.removePrefix("B:")?.trim()
+            tempLine = raw.firstOrNull { it.startsWith("T:") }?.removePrefix("T:")?.trim()
+        } else {
+            freqLine = raw.getOrNull(0)?.trim()
+            busyLine = raw.getOrNull(1)?.trim()
+            tempLine = raw.getOrNull(2)?.trim()
+        }
+
+        val curFreq = freqLine?.toLongOrNull()?.takeIf { it > 0L } ?: 0L
+        val busy = parsePercentInt(busyLine)
+        val tempRaw = tempLine?.toLongOrNull()
         val temp = if (tempRaw != null && tempRaw > 0L) {
             if (tempRaw > 1000L) tempRaw / 1000f else tempRaw.toFloat()
         } else null
@@ -422,8 +574,9 @@ class GpuStabilityRepository @Inject constructor(
             curFreqHz = curFreq,
             gpuBusyPct = busy,
             temperatureC = temp,
-            throttled = curFreq in 1..(targetFreqHz - 1),
+            throttled = targetFreqHz > 0L && curFreq in 1 until targetFreqHz,
             renderErrorCode = lastSeenRenderError?.takeIf { it != 0 },
+            fps = lastReportedFps,
         )
     }
 
@@ -444,12 +597,31 @@ class GpuStabilityRepository @Inject constructor(
     /** Pick the first working temperature path. Kept separate from [resolveFirstWorkingPath]
      *  because TEMP_FALLBACK_PATH is a fixed path and THERMAL_ZONE_CMDS are shell commands. */
     private suspend fun pickTemperatureCommand(): String? {
+        // 1. Prefer thermal_zone whose type explicitly identifies GPU / Adreno.
+        val zoneTypes = shellExecutor.execForOutput(
+            "for z in /sys/class/thermal/thermal_zone*; do t=$(cat \"\$z/type\" 2>/dev/null); [ -n \"\$t\" ] && echo \"\$z|\$t\"; done"
+        )
+        val gpuZone = zoneTypes.firstOrNull { line ->
+            val type = line.substringAfter('|', "").lowercase()
+            type.contains("gpu") || type.contains("adreno")
+        }?.substringBefore('|')?.trim()
+        if (!gpuZone.isNullOrEmpty()) {
+            val candidatePath = "$gpuZone/temp"
+            val value = shellExecutor.execForOutput("cat '$candidatePath' 2>/dev/null")
+                .firstOrNull()?.trim()?.toLongOrNull()
+            if (value != null && value > 0L) {
+                resolvedTempPath = candidatePath
+                return null
+            }
+        }
+        // 2. Fallback to kgsl-3d0/temp.
         val direct = shellExecutor.execForOutput("cat '$TEMP_FALLBACK_PATH' 2>/dev/null")
             .firstOrNull()?.trim()?.toLongOrNull()
         if (direct != null && direct > 0L) {
             resolvedTempPath = TEMP_FALLBACK_PATH
             return null  // resolvedTempPath handles it from here
         }
+        // 3. Last-resort thermal_zone0..2 fallback.
         for (cmd in THERMAL_ZONE_CMDS) {
             val value = shellExecutor.execForOutput("$cmd 2>/dev/null").firstOrNull()?.trim()?.toLongOrNull()
             if (value != null && value > 0L) return cmd
@@ -506,7 +678,8 @@ class GpuStabilityRepository @Inject constructor(
      */
     sealed class TestEvent {
         data class PointFinished(val result: FreqPointResult) : TestEvent()
-        data class SampleCollected(val sample: GpuSample) : TestEvent()
+        data class SampleCollected(val sample: GpuSample, val elapsedSec: Int = 0) : TestEvent()
+        data class CooldownState(val active: Boolean) : TestEvent()
         data class Failed(val reason: FailureReason) : TestEvent()
         data object AllCompleted : TestEvent()
         data object Aborted : TestEvent()
