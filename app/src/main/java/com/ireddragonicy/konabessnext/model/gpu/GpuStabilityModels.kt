@@ -32,6 +32,7 @@ data class GpuSample(
     val temperatureC: Float?,
     val throttled: Boolean,
     val renderErrorCode: Int? = null,
+    val fps: Float? = null,
 )
 
 /**
@@ -54,6 +55,9 @@ sealed class FailureReason {
 
     /** OpenGL renderer reported an error during the point. */
     data class RendererGlError(val glErrorHex: String) : FailureReason()
+
+    /** OpenGL renderer stopped producing frames (GPU hang / TDR). */
+    object RendererHang : FailureReason()
 
     /** GPU throttled below the configured threshold for too long. */
     data class ThrottledBelow(val throttleRatioPct: Int) : FailureReason()
@@ -124,6 +128,10 @@ data class GpuStabilityUiState(
     val failureMessage: String? = null,
     val maxGpuTempC: Float? = null,
     val throttlingRatioPct: Int = 70,
+    val cooldownSec: Int = 0,
+    val isCoolingDown: Boolean = false,
+    val abortOnThrottle: Boolean = false,
+    val currentFps: Float? = null,
     /**
      * The terminal status for which the results dialog was last presented.
      * The UI uses this together with [resultsDialogDismissed] to decide

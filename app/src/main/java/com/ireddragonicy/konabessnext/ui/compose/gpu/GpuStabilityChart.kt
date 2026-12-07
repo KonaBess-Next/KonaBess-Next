@@ -108,18 +108,61 @@ fun GpuStabilityChart(
             }
         },
         update = { chart ->
-            val data = buildLineData(
-                samples = samples,
-                freqColor = freqLineColor,
-                tempColor = tempLineColor,
-                freqLegend = freqLegend,
-                tempLegend = tempLegend,
-                secondsAxisFmt = secondsAxisFmt,
-            )
-            chart.data = data
-            chart.notifyDataSetChanged()
-            chart.invalidate()
-            chart.fitScreen()
+            chart.axisLeft.axisMinimum = axisMinMhz
+            chart.axisLeft.axisMaximum = axisMaxMhz
+
+            if (samples.isEmpty()) {
+                if (chart.data != null) {
+                    chart.clearValues()
+                    chart.data = null
+                    chart.tag = null
+                    chart.invalidate()
+                }
+                return@AndroidView
+            }
+
+            val tagState = chart.tag as? Pair<*, *>
+            val prevCount = tagState?.first as? Int ?: 0
+            val prevFirstTs = tagState?.second as? Long
+            val firstTs = samples.first().timestampMs
+            val existingData = chart.data
+
+            if (existingData != null &&
+                existingData.dataSetCount >= 2 &&
+                prevFirstTs == firstTs &&
+                samples.size >= prevCount
+            ) {
+                if (samples.size > prevCount) {
+                    val freqSet = existingData.getDataSetByIndex(0)
+                    val tempSet = existingData.getDataSetByIndex(1)
+                    for (idx in prevCount until samples.size) {
+                        val s = samples[idx]
+                        if (s.curFreqHz > 0L) {
+                            freqSet.addEntry(Entry(idx.toFloat(), s.curFreqHz / 1_000_000f))
+                        }
+                        s.temperatureC?.let { temp ->
+                            tempSet.addEntry(Entry(idx.toFloat(), temp))
+                        }
+                    }
+                    existingData.notifyDataChanged()
+                    chart.notifyDataSetChanged()
+                    chart.invalidate()
+                }
+            } else {
+                val data = buildLineData(
+                    samples = samples,
+                    freqColor = freqLineColor,
+                    tempColor = tempLineColor,
+                    freqLegend = freqLegend,
+                    tempLegend = tempLegend,
+                    secondsAxisFmt = secondsAxisFmt,
+                )
+                chart.data = data
+                chart.notifyDataSetChanged()
+                chart.invalidate()
+                chart.fitScreen()
+            }
+            chart.tag = samples.size to firstTs
         },
     )
 }
